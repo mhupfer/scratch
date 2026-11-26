@@ -35,6 +35,7 @@
 #include <getopt.h>
 #include <sys/introspection.h>
 //build: qcc test_threadpool2.c -o test_threadpool2 -I $(get_stage_dir)/nto/usr/include/ -L $(get_stage_dir)/nto/x86_64/lib/ -g -lintrospection
+//profile: qcc test_threadpool2.c -o test_threadpool2_prof -I $(get_stage_dir)/nto/usr/include/ -L $(get_stage_dir)/nto/x86_64/lib/ -g -lintrospection -g -finstrument-functions -lprofilingS
 //build ntoaarch64-gcc test_threadpool2.c -o test_threadpool2_aarch64 -I $(get_stage_dir)/nto/usr/include/ -L $(get_stage_dir)/nto/aarch64le/lib/ -g -lintrospection
 //profile: ntoaarch64-gcc test_threadpool2.c -o test_threadpool2_aarch64 -I $(get_stage_dir)/nto/usr/include/ -L $(get_stage_dir)/nto/aarch64le/lib/ -g -finstrument-functions -lprofilingS
 
@@ -59,12 +60,44 @@
 }
 #endif
 
+#define RESMGR_DEV "/dev/tpool2"
+#define NO_OF_WORKERS   5
+#define PULSE_CODE_TIMEOUT _PULSE_CODE_MINAVAIL
+
+/********************************/
+/* workloads                    */
+/********************************/
 typedef struct {
-    unsigned   tpversion;
-    unsigned    min_threads;
-    unsigned    max_threads;
-    unsigned    hysteresis;
-    unsigned    iterations;
+    unsigned    no_of_workers;
+    unsigned    ms;
+} workload_item_t;
+
+workload_item_t mixed_workload[] = {
+    {NO_OF_WORKERS, 200},
+    {2, 200},
+    {0, 200},
+    {NO_OF_WORKERS, 200},
+    {0, 0}
+};
+
+workload_item_t steady_workload[] = {
+    {NO_OF_WORKERS, 4000},
+    {0, 0}
+};
+
+
+/********************************/
+/* options                      */
+/********************************/
+typedef struct {
+    unsigned        tpversion;
+    unsigned        min_threads;
+    unsigned        max_threads;
+    unsigned        hysteresis;
+    unsigned        shysteresis;
+    unsigned        iterations;
+    unsigned        channel_width;
+    workload_item_t *wl;
 } cmdline_options;
 
 typedef struct {
@@ -72,11 +105,8 @@ typedef struct {
     char *progname;
 } timeout_context_t;
 
-#define RESMGR_DEV "/dev/tpool2"
-#define NO_OF_WORKERS   5
-#define PULSE_CODE_TIMEOUT _PULSE_CODE_MINAVAIL
 
-int do_test(cmdline_options const*const opts, dispatch_t *const dpp, int chid, timer_t timer_id);
+int do_test(cmdline_options const*const opts, dispatch_t *const dpp, int chid, timer_t timer_id, workload_item_t *workload);
 static void *monitor_thread(void *arg);
 
 /********************************/
@@ -91,14 +121,20 @@ void print_usage() {
 /********************************/
 static int parse_options(int argc, char **argv, cmdline_options *opts) {
     int result = 0;
-    opts->tpversion = 2;
-    opts->min_threads = 2;
-    opts->max_threads = 100;
-    opts->hysteresis = 2;
-    opts->iterations = 1;
+    
+    *opts = (cmdline_options) {
+        .tpversion = 2,
+        .min_threads = 2,
+        .max_threads = 100,
+        .hysteresis = 2,
+        .shysteresis = 2,
+        .iterations = 1,
+        .wl = mixed_workload,
+        .channel_width = 1
+    };
 
     while (optind < argc) {
-        int c = getopt(argc, argv, "v:m:M:h:?i:");
+        int c = getopt(argc, argv, "v:m:M:h:?i:w:s:W:");
 
         if (c == -1) {
             break;
@@ -117,8 +153,22 @@ static int parse_options(int argc, char **argv, cmdline_options *opts) {
             case 'h':
                 opts->hysteresis = atoi(optarg);
                 break;
+            case 's':
+                opts->shysteresis = atoi(optarg);
+                break;
             case 'i':
                 opts->iterations = atoi(optarg);
+                break;
+            case 'W':
+                opts->channel_width = atoi(optarg);
+                break;
+            case 'w':
+                if (strcasecmp(optarg, "mixed") == 0) {
+                    opts->wl = mixed_workload;
+                }
+                if (strcasecmp(optarg, "steady") == 0) {
+                    opts->wl = steady_workload;
+                }
                 break;
             case '?':
                 print_usage();
@@ -148,6 +198,10 @@ static int parse_options(int argc, char **argv, cmdline_options *opts) {
     }
 
     if (opts->iterations == 0) {
+        result = EINVAL;
+    }
+
+    if (opts->channel_width == 0) {
         result = EINVAL;
     }
 
@@ -304,44 +358,36 @@ void *open_read(void *arg) {
 /* drain_pulses                 */
 /********************************/
 static void
-drain_pulses(int chid)
+drain_pulses(int chid, unsigned channel_width)
 {
-    for (;;) {
-        struct _pulse pulse;
-        const uint64_t no_wait = 0;
+    for (int cur_chid = chid; cur_chid < chid + channel_width; cur_chid++) {
+        for (;;) {
+            struct _pulse pulse;
+            const uint64_t no_wait = 0;
 
-        /*
-         * TimerTimeout applies to the next receive operation only.
-         * Re-arm it before every MsgReceivePulse_r().
-         */
-        if (TimerTimeout(CLOCK_MONOTONIC,
-                         _NTO_TIMEOUT_RECEIVE,
-                         NULL,
-                         &no_wait,
-                         NULL) == -1) {
-            perror("TimerTimeout");
-            return;
-        }
-
-        const int rc = MsgReceivePulse_r(
-            chid, &pulse, sizeof(pulse), NULL);
-
-        if (rc == EOK) {
-            continue;
-        }
-
-        if (rc == ETIMEDOUT) {
             /*
-             * No pulse was pending when the receive was attempted.
-             */
-            return;
-        }
+            * TimerTimeout applies to the next receive operation only.
+            * Re-arm it before every MsgReceivePulse_r().
+            */
+            if (TimerTimeout(CLOCK_MONOTONIC,
+                            _NTO_TIMEOUT_RECEIVE,
+                            NULL,
+                            &no_wait,
+                            NULL) == -1) {
+                perror("TimerTimeout");
+                return;
+            }
 
-        if (rc == EINTR) {
-            continue;
-        }
+            const int rc = MsgReceivePulse_r(
+                cur_chid, &pulse, sizeof(pulse), NULL);
 
-        return;
+            if ((rc == EOK) || (rc == EINTR)) {
+                continue;
+            }
+
+            // timeout or error
+            break;
+        }
     }
 }
 
@@ -369,6 +415,12 @@ int main(int argc, char* argv[]) {
 
     if (chid == -1) {
         test_abort(ChannelCreate, errno);
+    }
+
+    if (opts.channel_width > 1) {
+        if (ChannelCtl(chid, _NTO_CCTL_WIDE, &opts.channel_width) != 0) {
+            test_abort(ChannelCtl, errno);
+        }
     }
 
     // setup the thread pool
@@ -417,9 +469,9 @@ int main(int argc, char* argv[]) {
     for (unsigned u = 0; u < opts.iterations; u++) {
         printf(PASSED"Iteration %u"ENDC"\n", u + 1);
         init_gate(&gate);
-        drain_pulses(chid);
+        drain_pulses(chid, opts.channel_width);
         
-        int rc = do_test(&opts, dpp, chid, timer_id);
+        int rc = do_test(&opts, dpp, chid, timer_id, opts.wl);
 
         if (rc != EOK) {
             test_failed(do_test, rc);
@@ -444,13 +496,15 @@ int main(int argc, char* argv[]) {
 /* tp2_error_func               */
 /********************************/
 static void tp2_error_func(char const*const msg, unsigned loc, int err_no) {
+    trace_logf(42, "%s:%d %d", msg, loc, err_no);
     fprintf(stderr, FAILED"%s:%d %s"ENDC"\n", msg, loc, strerror(err_no));
 }
 
 /********************************/
 /* do_test                      */
 /********************************/
-int do_test(cmdline_options const*const opts, dispatch_t *const dpp, int chid, timer_t timer_id) {
+int do_test(cmdline_options const*const opts, dispatch_t *const dpp, int chid, 
+        timer_t timer_id, workload_item_t *workload) {
     thread_pool2_t  *pool2 = NULL;
     thread_pool_t   *pool = NULL;
 
@@ -458,8 +512,10 @@ int do_test(cmdline_options const*const opts, dispatch_t *const dpp, int chid, t
         thread_pool2_attr_t poolattr;     
         
         thread_pool2_attr_init(&poolattr, dpp, chid, opts->min_threads, opts->max_threads);
+        poolattr.channel_width = opts->channel_width;
         poolattr.tid_name = "Malocher2";
         poolattr.hysteresis = opts->hysteresis;
+        poolattr.send_hysteresis = opts->shysteresis;
         poolattr.error_func = tp2_error_func;
         poolattr.flags = THREAD_POOL2_FLAG_CALL_BLOCK_ERRF;
         
@@ -524,14 +580,10 @@ int do_test(cmdline_options const*const opts, dispatch_t *const dpp, int chid, t
     }
 
     // work simulation
-    update_gate(NO_OF_WORKERS);
-    mssleep(200);
-    update_gate(2);
-    mssleep(200);
-    update_gate(0);
-    mssleep(200);
-    update_gate(NO_OF_WORKERS);
-    mssleep(200);
+    for (unsigned idx = 0; workload[idx].ms != 0; idx++) {
+        update_gate(workload[idx].no_of_workers);
+        mssleep(workload[idx].ms);
+    }
 
     // stop workers
     update_gate(-1);

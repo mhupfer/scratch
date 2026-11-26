@@ -31,6 +31,7 @@
 // #include <sys/procfs.h>
 //#include <sys/trace.h>
 //#include <spawn.h>
+//#include <devctl.h>
 
 //build: 
 
